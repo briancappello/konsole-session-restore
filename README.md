@@ -116,7 +116,7 @@ If no rule gives a match, the window stays where it is. The script looks for new
 
 **opencode.** The plugin records the session that each opencode instance shows. It writes the session ID to `~/.local/state/opencode-tui-sessions/<pid>.json`. The save uses this file, so each tab opens the same session again. This works also after you change the session inside opencode. If a tab has no record, the save uses the most recent session in the tab's directory.
 
-**opencode tab status.** A second plugin shows the state of each opencode tab as a mark at the start of the tab title: 🟡 the agent works, 🔴 the agent waits for you (a permission or a question, also from a subagent), 🟢 the agent is done. The plugin restores the original tab title when opencode stops.
+**opencode tab status.** A second plugin shows the state of each opencode tab as a mark at the start of the tab title: 🟡 the agent works, 🔵 the agent is free but background work it started (a subagent or a shell command) still runs, 🔴 the agent waits for you (a permission or a question, also from a subagent), 🟢 the agent is done. The plugin restores the original tab title when opencode stops.
 
 ## Troubleshooting
 

@@ -24,8 +24,9 @@ const fail = (msg) => { console.error("FAIL:", msg, "\n" + log()); process.exit(
 
 let route = { type: "home" }
 let status = "idle"
+const statuses = {}
 const handlers = new Map()
-const sessions = { root: {}, child: { parentID: "root" } }
+const sessions = { root: {}, child: { parentID: "root" }, other: {} }
 const ctx = {
   ui: { router: { current: () => route } },
   data: {
@@ -33,7 +34,7 @@ const ctx = {
     session: {
       get: (id) => sessions[id],
       family: () => ["child"],
-      status: () => status,
+      status: (id) => statuses[id] ?? (id === "root" ? status : "idle"),
       permission: { list: () => undefined },
       form: { list: (id) => (id === "child" ? [{ id: "f-old" }] : undefined) },
     },
@@ -74,6 +75,21 @@ if (lastTitle() !== "🟡 %d : %n") fail("form from an unrelated session must no
 status = "idle"; emit("session.execution.succeeded", { sessionID: "root" })
 await sleep(50)
 if (lastTitle() !== "🟢 %d : %n") fail("finished session should show done")
+
+statuses.child = "running"; emit("session.execution.started", { sessionID: "child" })
+await sleep(50)
+if (lastTitle() !== "🔵 %d : %n") fail("running background subagent should show background")
+statuses.child = "idle"; emit("session.execution.succeeded", { sessionID: "child" })
+await sleep(50)
+if (lastTitle() !== "🟢 %d : %n") fail("finished background subagent should return to done")
+
+emit("shell.created", { info: { id: "sh1", status: "running", metadata: { sessionID: "child" } } })
+await sleep(50)
+if (lastTitle() !== "🔵 %d : %n") fail("running background shell should show background")
+emit("shell.created", { info: { id: "sh2", status: "running", metadata: { sessionID: "other" } } })
+emit("shell.exited", { id: "sh1", status: "exited", exit: 0 })
+await sleep(50)
+if (lastTitle() !== "🟢 %d : %n") fail("exited shell should return to done; unrelated shells must not count")
 
 const file = `${process.env.XDG_STATE_HOME}/opencode-tui-sessions/${process.pid}.json`
 await sleep(1100)

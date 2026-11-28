@@ -2,8 +2,9 @@
  * Shows the agent state of this opencode TUI as a glyph in its Konsole tab title.
  *
  *   🔴 blocked  a permission or question waits for the user (also from subagents)
- *   🟡 working  the session is busy
- *   🟢 done     the session finished; stays until the next prompt
+ *   🟡 working     the session is busy
+ *   🔵 background  the session is idle, but a subagent or shell command it started still runs
+ *   🟢 done        the session finished; stays until the next prompt
  *
  * Konsole's default tab title format (e.g. "%d : %n") ignores titles set by
  * programs through OSC escapes, so the glyph is prepended to the tab title
@@ -17,11 +18,11 @@ import { existsSync } from "node:fs"
 import { delimiter, join } from "node:path"
 import type { Plugin } from "@opencode/plugin/tui"
 
-type State = "none" | "working" | "blocked" | "done"
+type State = "none" | "working" | "background" | "blocked" | "done"
 type Context = Plugin.Context
 
-const GLYPH: Record<State, string> = { none: "", working: "🟡 ", blocked: "🔴 ", done: "🟢 " }
-const OWN_PREFIX = /^(?:🟡|🔴|🟢) /u
+const GLYPH: Record<State, string> = { none: "", working: "🟡 ", background: "🔵 ", blocked: "🔴 ", done: "🟢 " }
+const OWN_PREFIX = /^(?:🟡|🔵|🔴|🟢) /u
 const CONTEXTS = [0, 1] // 0 = local tab title format, 1 = remote (ssh) tab title format
 const POLL_MS = 500
 
@@ -82,6 +83,11 @@ function setup(ctx: Context) {
   const parents = new Map<string, string | undefined>()
   // Sessions this TUI has seen run, so idle after work reads as "done".
   const ran = new Set<string>()
+  // Sessions seen running, so a background subagent the data cache has not loaded still counts.
+  const running = new Set<string>()
+  // Running shell commands by shell ID -> owning session. Commands the agent ran in the
+  // background keep running after their session goes idle.
+  const shells = new Map<string, string>()
 
   // Undefined forces the first write, which also clears a stale glyph left by a crash.
   let shown: State | undefined
@@ -108,6 +114,20 @@ function setup(ctx: Context) {
       for (const item of ctx.data.session.permission.list(member) ?? []) pending.set(`permission:${item.id}`, member)
       for (const item of ctx.data.session.form.list(member) ?? []) pending.set(`form:${item.id}`, member)
     }
+    for (const shell of ctx.data.shell?.list() ?? []) trackShell(shell)
+  }
+
+  const trackShell = (shell: { id: string; status: string; metadata?: Record<string, any> }) => {
+    const owner = shell.metadata?.sessionID
+    if (shell.status === "running" && typeof owner === "string") shells.set(shell.id, owner)
+  }
+
+  const backgroundWork = (rootID: string): boolean => {
+    for (const member of new Set([...running, ...ctx.data.session.family(rootID)])) {
+      if (member !== rootID && ctx.data.session.status(member) === "running" && root(member) === rootID) return true
+    }
+    for (const owner of shells.values()) if (root(owner) === rootID) return true
+    return false
   }
 
   const compute = (): State => {
@@ -121,6 +141,10 @@ function setup(ctx: Context) {
     if (ctx.data.session.status(rootID) === "running") {
       ran.add(rootID)
       return "working"
+    }
+    if (backgroundWork(rootID)) {
+      ran.add(rootID)
+      return "background"
     }
     return ran.has(rootID) ? "done" : "none"
   }
@@ -149,7 +173,9 @@ function setup(ctx: Context) {
     }),
     ctx.data.on("session.deleted", (e) => {
       parents.delete(e.data.sessionID)
+      running.delete(e.data.sessionID)
       for (const [key, owner] of pending) if (owner === e.data.sessionID) pending.delete(key)
+      for (const [id, owner] of shells) if (owner === e.data.sessionID) shells.delete(id)
       update()
     }),
     ctx.data.on("permission.asked", (e) => {
@@ -173,12 +199,27 @@ function setup(ctx: Context) {
       update()
     }),
     ctx.data.on("session.execution.started", (e) => {
+      running.add(e.data.sessionID)
       ran.add(root(e.data.sessionID))
       update()
     }),
-    ctx.data.on("session.execution.succeeded", update),
-    ctx.data.on("session.execution.failed", update),
-    ctx.data.on("session.execution.interrupted", update),
+    ...(["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] as const).map(
+      (type) =>
+        ctx.data.on(type, (e) => {
+          running.delete(e.data.sessionID)
+          update()
+        }),
+    ),
+    ctx.data.on("shell.created", (e) => {
+      trackShell(e.data.info)
+      update()
+    }),
+    ...(["shell.exited", "shell.deleted"] as const).map((type) =>
+      ctx.data.on(type, (e) => {
+        shells.delete(e.data.id)
+        update()
+      }),
+    ),
   ]
 
   update()
