@@ -114,7 +114,6 @@ function setup(ctx: Context) {
       for (const item of ctx.data.session.permission.list(member) ?? []) pending.set(`permission:${item.id}`, member)
       for (const item of ctx.data.session.form.list(member) ?? []) pending.set(`form:${item.id}`, member)
     }
-    for (const shell of ctx.data.shell?.list() ?? []) trackShell(shell)
   }
 
   const trackShell = (shell: { id: string; status: string; metadata?: Record<string, any> }) => {
@@ -127,6 +126,12 @@ function setup(ctx: Context) {
       if (member !== rootID && ctx.data.session.status(member) === "running" && root(member) === rootID) return true
     }
     for (const owner of shells.values()) if (root(owner) === rootID) return true
+    // The cache holds only running shells, and loads after startup, so shells that
+    // predate this TUI or a plugin reload show up here on a later poll.
+    for (const shell of ctx.data.shell?.list() ?? []) {
+      const owner = shell.metadata?.sessionID
+      if (shell.status === "running" && typeof owner === "string" && root(owner) === rootID) return true
+    }
     return false
   }
 

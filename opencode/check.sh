@@ -25,6 +25,7 @@ const fail = (msg) => { console.error("FAIL:", msg, "\n" + log()); process.exit(
 let route = { type: "home" }
 let status = "idle"
 const statuses = {}
+let cachedShells = []
 const handlers = new Map()
 const sessions = { root: {}, child: { parentID: "root" }, other: {} }
 const ctx = {
@@ -38,6 +39,7 @@ const ctx = {
       permission: { list: () => undefined },
       form: { list: (id) => (id === "child" ? [{ id: "f-old" }] : undefined) },
     },
+    shell: { list: () => cachedShells },
   },
 }
 const emit = (type, data) => handlers.get(type)?.({ type, data })
@@ -90,6 +92,14 @@ emit("shell.created", { info: { id: "sh2", status: "running", metadata: { sessio
 emit("shell.exited", { id: "sh1", status: "exited", exit: 0 })
 await sleep(50)
 if (lastTitle() !== "🟢 %d : %n") fail("exited shell should return to done; unrelated shells must not count")
+
+// A shell that predates the plugin has no event; it only appears once the cache loads.
+cachedShells = [{ id: "sh-old", status: "running", metadata: { sessionID: "root" } }]
+await sleep(600)
+if (lastTitle() !== "🔵 %d : %n") fail("shell found in the cache after startup should show background")
+cachedShells = []
+await sleep(600)
+if (lastTitle() !== "🟢 %d : %n") fail("shell gone from the cache should return to done")
 
 const file = `${process.env.XDG_STATE_HOME}/opencode-tui-sessions/${process.pid}.json`
 await sleep(1100)
