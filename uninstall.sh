@@ -4,7 +4,7 @@
 #   ./uninstall.sh [--purge]
 #
 # --purge also deletes saved snapshots (~/.local/state/konsole-state) and the
-# opencode tracker state; without it they are kept.
+# opencode/agy tracker state; without it they are kept.
 set -euo pipefail
 
 PURGE=no
@@ -59,14 +59,37 @@ for plugin in plugins:
     else:
         Path(plugin).unlink(missing_ok=True)
     print(f"removed {plugin}")
+
+agy_settings = m.get("agy_settings")
+if agy_settings:
+    spath = Path(agy_settings)
+    try:
+        cfg = json.loads(spath.read_text())
+        cur_title = cfg.get("title") if isinstance(cfg, dict) else None
+        if isinstance(cur_title, dict) and "konsole-bridge" in str(cur_title.get("command", "")):
+            prev = m.get("agy_previous_title") or {}
+            if prev.get("present"):
+                cfg["title"] = prev.get("value")
+            else:
+                cfg.pop("title", None)
+            spath.write_text(json.dumps(cfg, indent=2) + "\n")
+            print(f"restored title setting in {spath}")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        print(f"NOTE: remove konsole-bridge from {spath} by hand")
+agy_bridge = m.get("agy_bridge")
+if agy_bridge:
+    Path(agy_bridge).unlink(missing_ok=True)
+    print(f"removed {agy_bridge}")
 PY
 
 systemctl --user daemon-reload
 rm -f "$MANIFEST"
 if [[ "$PURGE" == yes ]]; then
-    rm -rf "$STATE" "${STATE_ROOT}/opencode-tui-sessions"
+    rm -rf "$STATE" "${STATE_ROOT}/opencode-tui-sessions" "${STATE_ROOT}/agy-tui-sessions"
     echo "deleted saved snapshots"
 else
     echo "kept saved snapshots in ${STATE} (use --purge to delete)"
 fi
-echo "Uninstalled. Running opencode instances keep the tracker until restarted."
+echo "Uninstalled. Running opencode/agy instances keep their integration until restarted."

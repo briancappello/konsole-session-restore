@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install konsole-session-restore for the current user (no root needed).
 #
-#   ./install.sh [--bin-dir DIR] [--no-opencode]
+#   ./install.sh [--bin-dir DIR] [--no-opencode] [--no-agy]
 #
 # Safe to re-run: existing settings are merged, not overwritten, and every change
 # is recorded in a manifest that uninstall.sh uses to undo exactly that.
@@ -10,17 +10,20 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 WITH_OPENCODE=auto
+WITH_AGY=auto
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --bin-dir) BIN_DIR="$2"; shift 2 ;;
         --no-opencode) WITH_OPENCODE=no; shift ;;
+        --no-agy) WITH_AGY=no; shift ;;
         -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
 
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
+AGY_DIR="${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/konsole-state"
 UNIT_DIR="${CONFIG}/systemd/user"
 AUTOSTART_DIR="${CONFIG}/autostart"
@@ -54,6 +57,9 @@ python3 -c 'import dbus' 2>/dev/null \
 if [[ "$WITH_OPENCODE" == auto ]]; then
     if command -v opencode >/dev/null || [[ -d "${CONFIG}/opencode" ]]; then WITH_OPENCODE=yes; else WITH_OPENCODE=no; fi
 fi
+if [[ "$WITH_AGY" == auto ]]; then
+    if command -v agy >/dev/null || [[ -d "${AGY_DIR}" ]]; then WITH_AGY=yes; else WITH_AGY=no; fi
+fi
 
 # --- Files -----------------------------------------------------------------------
 mkdir -p "$BIN_DIR" "$UNIT_DIR" "$AUTOSTART_DIR" "$STATE"
@@ -66,9 +72,9 @@ sed "s|@BIN@|${BIN}|g" "${REPO}/autostart/konsole-state-restore.desktop" \
 say "installed ${BIN}, systemd timer, logout watcher and login autostart entry"
 
 # --- Settings merges (recorded in the manifest) -----------------------------------
-WITH_OPENCODE="$WITH_OPENCODE" CONFIG="$CONFIG" REPO="$REPO" BIN="$BIN" MANIFEST="$MANIFEST" \
+WITH_OPENCODE="$WITH_OPENCODE" WITH_AGY="$WITH_AGY" AGY_DIR="$AGY_DIR" CONFIG="$CONFIG" REPO="$REPO" BIN="$BIN" MANIFEST="$MANIFEST" \
 UNIT_DIR="$UNIT_DIR" AUTOSTART_DIR="$AUTOSTART_DIR" python3 - <<'PY'
-import json, os, re, shutil, subprocess
+import json, os, re, shlex, shutil, subprocess
 from pathlib import Path
 
 env = os.environ
@@ -141,6 +147,61 @@ if env["WITH_OPENCODE"] == "yes":
         print(f"installed opencode {label} plugin (restart opencode instances to load it)")
     manifest["opencode_plugins"] = plugins_installed
     manifest["opencode_config_entries"] = entries
+
+# Optional Antigravity CLI (agy) bridge: installed as a custom `title` command in
+# ~/.gemini/antigravity-cli/settings.json. Tracks the active conversation per PID
+# and updates the Konsole tab title glyph over D-Bus. Any existing user `title`
+# command is chained via --chain and restored verbatim on uninstall.
+if env["WITH_AGY"] == "yes":
+    agy_dir = Path(env["AGY_DIR"])
+    agy_dir.mkdir(parents=True, exist_ok=True)
+    bridge_dst = agy_dir / "konsole-bridge"
+    shutil.copyfile(Path(env["REPO"]) / "agy/konsole-bridge", bridge_dst)
+    bridge_dst.chmod(0o755)
+    manifest["agy_bridge"] = str(bridge_dst)
+    settings_path = agy_dir / "settings.json"
+    try:
+        cfg = json.loads(settings_path.read_text()) if settings_path.exists() else {}
+        if not isinstance(cfg, dict):
+            raise ValueError("settings.json root is not an object")
+    except ValueError:
+        print(f"NOTE: {settings_path} is not plain JSON; configure title.command = \"{bridge_dst}\" by hand")
+    else:
+        existing_title = cfg.get("title")
+        already_ours = (
+            isinstance(existing_title, dict)
+            and "konsole-bridge" in str(existing_title.get("command", ""))
+        )
+        if "agy_previous_title" not in manifest and not already_ours:
+            manifest["agy_previous_title"] = {
+                "present": "title" in cfg,
+                "value": existing_title,
+            }
+        prev = manifest.get("agy_previous_title") or {}
+        prev_val = prev.get("value") if prev.get("present") else None
+        chain_cmd = (
+            prev_val.get("command")
+            if isinstance(prev_val, dict)
+            and isinstance(prev_val.get("command"), str)
+            and prev_val.get("command").strip()
+            and "konsole-bridge" not in prev_val.get("command")
+            else None
+        )
+        bridge_cmd = (
+            f"{shlex.quote(str(bridge_dst))} --chain {shlex.quote(chain_cmd)}"
+            if chain_cmd
+            else shlex.quote(str(bridge_dst))
+        )
+        desired_title = {"type": "command", "command": bridge_cmd, "enabled": True}
+        if cfg.get("title") != desired_title:
+            cfg["title"] = desired_title
+            settings_path.write_text(json.dumps(cfg, indent=2) + "\n")
+        manifest["agy_settings"] = str(settings_path)
+        print(
+            "installed agy Konsole title bridge"
+            + (" (chaining existing title command)" if chain_cmd else "")
+            + " (restart agy instances to load it)"
+        )
 
 manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
 PY

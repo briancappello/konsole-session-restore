@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""Antigravity CLI (agy) -> Konsole bridge (session tracker + tab status glyph).
+
+Configured as a custom `title` command in ~/.gemini/antigravity-cli/settings.json:
+
+  {
+    "title": {
+      "type": "command",
+      "command": "/path/to/konsole-bridge",
+      "enabled": true
+    }
+  }
+
+On each state update, agy pipes a JSON session payload to stdin and uses stdout
+as the terminal window title. This bridge:
+
+  1. Records the active conversation_id for the owning agy PID in
+     $XDG_STATE_HOME/agy-tui-sessions/<pid>.json so `konsole-state` can reopen
+     the exact conversation after a reboot (including after /resume or /fork).
+  2. Shows the agent state as a glyph at the start of the Konsole tab title
+     format over D-Bus (Konsole's default "%d : %n" ignores OSC titles):
+       🔴 blocked     reviewing / authenticating / waiting / error
+       🟡 working     model working or running a tool
+       🔵 background  idle, but a background task or subagent is still running
+       🟢 done        finished after running; stays until the next prompt
+  3. Spawns a tiny detached reaper once per agy PID (waiting via Linux pidfd)
+     that restores the original Konsole tab title format and removes state files
+     as soon as agy exits.
+  4. Emits a window title on stdout, optionally chaining an existing user title
+     command via `--chain <command>`.
+
+Optional debugging: set KONSOLE_AGY_DEBUG_LOG=/path/to/file.jsonl to append raw
+payloads and computed states.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+GLYPHS = {
+    "none": "",
+    "working": "🟡 ",
+    "background": "🔵 ",
+    "blocked": "🔴 ",
+    "done": "🟢 ",
+}
+OWN_PREFIX = re.compile(r"^(?:🟡|🔵|🔴|🟢) ")
+CONTEXTS = (0, 1)  # 0 = local tab title format, 1 = remote (ssh) tab title format
+
+BLOCKED_STATES = {
+    "reviewing",
+    "authenticating",
+    "blocked",
+    "waiting",
+    "waiting_for_approval",
+    "approval",
+    "needs_approval",
+    "error",
+}
+WORKING_STATES = {
+    "working",
+    "tool_use",
+    "thinking",
+    "running",
+}
+RUNNING_SUBAGENT_STATES = {"running", "working", "in_progress"}
+
+
+def state_dir_default():
+    xdg_state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+    return xdg_state / "agy-tui-sessions"
+
+
+def find_qdbus():
+    for cand in (
+        "qdbus6",
+        "qdbus-qt6",
+        "/usr/lib/qt6/bin/qdbus",
+        "/usr/lib64/qt6/bin/qdbus",
+        "/usr/lib/x86_64-linux-gnu/qt6/bin/qdbus",
+        "/usr/lib/aarch64-linux-gnu/qt6/bin/qdbus",
+        "qdbus",
+    ):
+        path = shutil.which(cand) if "/" not in cand else (cand if os.access(cand, os.X_OK) else None)
+        if path:
+            return path
+    return None
+
+
+def proc_argv(pid):
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return [a.decode(errors="replace") for a in raw.split(b"\0") if a] or None
+
+
+def proc_ppid(pid):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def proc_start_epoch(pid):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        btime = next(
+            int(line.split()[1])
+            for line in Path("/proc/stat").read_text().splitlines()
+            if line.startswith("btime ")
+        )
+        return btime + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+    except (OSError, StopIteration, IndexError, ValueError):
+        return None
+
+
+def resolve_agy_pid(explicit_pid=None):
+    """Find the owning agy PID by walking ancestors past `sh -c`."""
+    if explicit_pid is not None:
+        return explicit_pid
+    env_pid = os.environ.get("AGY_PID")
+    if env_pid and env_pid.isdigit():
+        return int(env_pid)
+    pid = os.getppid()
+    fallback = pid
+    for _ in range(8):
+        if not pid or pid <= 1:
+            break
+        argv = proc_argv(pid)
+        if argv and Path(argv[0]).name == "agy":
+            return pid
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            if comm == "agy":
+                return pid
+        except OSError:
+            pass
+        pid = proc_ppid(pid)
+    return fallback
+
+
+def atomic_write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data) + "\n")
+    os.replace(tmp, path)
+
+
+@contextmanager
+def pid_lock(state_dir, pid):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / f"{pid}.lock"
+    with open(lock_path, "a+") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+
+
+def qdbus_read_format(qdbus, service, obj, tab):
+    try:
+        r = subprocess.run(
+            [qdbus, service, obj, "tabTitleFormat", str(tab)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if r.returncode != 0:
+            return None
+        return OWN_PREFIX.sub("", r.stdout.rstrip("\n"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def qdbus_write_format(qdbus, service, obj, tab, fmt):
+    try:
+        subprocess.run(
+            [qdbus, service, obj, "setTabTitleFormat", str(tab), fmt],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def has_background_work(payload):
+    task_count = payload.get("task_count")
+    if isinstance(task_count, (int, float)) and task_count > 0:
+        return True
+    subagents = payload.get("subagents")
+    if isinstance(subagents, list):
+        for sub in subagents:
+            if isinstance(sub, dict):
+                status = str(sub.get("status") or "").lower()
+                if status in RUNNING_SUBAGENT_STATES:
+                    return True
+    return False
+
+
+def compute_state(payload, conv_key, ran_set):
+    agent_state = str(payload.get("agent_state") or "").lower()
+    if agent_state in BLOCKED_STATES:
+        return "blocked"
+    if agent_state in WORKING_STATES:
+        if conv_key:
+            ran_set.add(conv_key)
+        return "working"
+    if has_background_work(payload):
+        if conv_key:
+            ran_set.add(conv_key)
+        return "background"
+    if agent_state == "initializing":
+        return "none"
+    return "done" if (conv_key and conv_key in ran_set) else "none"
+
+
+def pid_matches(pid, expected_started):
+    if not pid or pid <= 1:
+        return False
+    started = proc_start_epoch(pid)
+    if started is None:
+        return False
+    if expected_started is None:
+        return True
+    return abs(started - expected_started) < 2.0
+
+
+def spawn_reaper(agy_pid, agy_started, state_dir):
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--reap",
+        str(agy_pid),
+        "--state-dir",
+        str(state_dir),
+    ]
+    if agy_started is not None:
+        cmd += ["--started", f"{agy_started:.6f}"]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    return proc.pid, proc_start_epoch(proc.pid)
+
+
+def wait_for_exit(pid, expected_started):
+    """Block until `pid` (with `expected_started`) exits. Uses Linux pidfd when available."""
+    if not pid_matches(pid, expected_started):
+        return
+    if hasattr(os, "pidfd_open"):
+        try:
+            pidfd = os.pidfd_open(pid, 0)
+        except OSError:
+            pidfd = None
+        if pidfd is not None:
+            try:
+                if not pid_matches(pid, expected_started):
+                    return
+                select.select([pidfd], [], [])
+                return
+            finally:
+                os.close(pidfd)
+    while pid_matches(pid, expected_started):
+        time.sleep(0.5)
+
+
+def run_reaper(agy_pid, expected_started, state_dir):
+    wait_for_exit(agy_pid, expected_started)
+    bridge_file = state_dir / f"{agy_pid}.bridge.json"
+    tracker_file = state_dir / f"{agy_pid}.json"
+    lock_file = state_dir / f"{agy_pid}.lock"
+    try:
+        with pid_lock(state_dir, agy_pid):
+            # If the PID was already reused by a newer agy instance, leave its state intact.
+            if bridge_file.exists():
+                try:
+                    bridge = json.loads(bridge_file.read_text())
+                except (OSError, ValueError):
+                    bridge = None
+                if bridge is not None:
+                    rec_started = bridge.get("started")
+                    if (
+                        expected_started is not None
+                        and rec_started is not None
+                        and abs(rec_started - expected_started) >= 2.0
+                    ):
+                        return 0
+                    service = bridge.get("service")
+                    obj = bridge.get("session")
+                    original = bridge.get("original") or {}
+                    qdbus = find_qdbus()
+                    if qdbus and service and obj and original:
+                        for tab, fmt in original.items():
+                            qdbus_write_format(qdbus, service, obj, tab, fmt)
+            tracker_file.unlink(missing_ok=True)
+            bridge_file.unlink(missing_ok=True)
+    finally:
+        # Remove the lock file only if no new live process with this PID replaced it.
+        if not pid_matches(agy_pid, None):
+            lock_file.unlink(missing_ok=True)
+    return 0
+
+
+def update_tracker(state_dir, agy_pid, agy_started, session_id, cwd):
+    tracker_file = state_dir / f"{agy_pid}.json"
+    existing = None
+    try:
+        if tracker_file.exists():
+            if agy_started is None or tracker_file.stat().st_mtime >= agy_started - 1:
+                existing = json.loads(tracker_file.read_text())
+    except (OSError, ValueError):
+        existing = None
+    if existing and existing.get("sessionID") == session_id and existing.get("cwd") == cwd:
+        return
+    atomic_write_json(
+        tracker_file,
+        {
+            "pid": agy_pid,
+            "sessionID": session_id,
+            "cwd": cwd,
+            "updatedAt": int(time.time() * 1000),
+        },
+    )
+
+
+def update_bridge(state_dir, agy_pid, payload, session_id, cwd):
+    agy_started = proc_start_epoch(agy_pid)
+    service = os.environ.get("KONSOLE_DBUS_SERVICE")
+    obj = os.environ.get("KONSOLE_DBUS_SESSION")
+    qdbus = find_qdbus() if (service and obj) else None
+
+    with pid_lock(state_dir, agy_pid):
+        update_tracker(state_dir, agy_pid, agy_started, session_id, cwd)
+
+        bridge_file = state_dir / f"{agy_pid}.bridge.json"
+        bridge = None
+        try:
+            if bridge_file.exists():
+                data = json.loads(bridge_file.read_text())
+                rec_started = data.get("started")
+                if agy_started is None or rec_started is None or abs(rec_started - agy_started) < 2.0:
+                    bridge = data
+        except (OSError, ValueError):
+            bridge = None
+
+        if bridge is None:
+            original = {}
+            if qdbus and service and obj:
+                for tab in CONTEXTS:
+                    fmt = qdbus_read_format(qdbus, service, obj, tab)
+                    if fmt is not None:
+                        original[str(tab)] = fmt
+            bridge = {
+                "pid": agy_pid,
+                "started": agy_started,
+                "service": service,
+                "session": obj,
+                "original": original,
+                "shown": None,  # Forces first write, clearing any stale glyph from a crash.
+                "ran": [],
+                "reaper_pid": None,
+                "reaper_started": None,
+            }
+
+        ran_set = set(bridge.get("ran") or [])
+        conv_key = session_id or "__home__"
+        next_state = compute_state(payload, conv_key, ran_set)
+        bridge["ran"] = sorted(ran_set)
+
+        original = bridge.get("original") or {}
+        if qdbus and service and obj and original and next_state != bridge.get("shown"):
+            glyph = GLYPHS[next_state]
+            for tab, fmt in original.items():
+                qdbus_write_format(qdbus, service, obj, tab, glyph + fmt)
+            bridge["shown"] = next_state
+
+        reaper_pid = bridge.get("reaper_pid")
+        reaper_started = bridge.get("reaper_started")
+        if not pid_matches(reaper_pid, reaper_started):
+            try:
+                rpid, rstarted = spawn_reaper(agy_pid, agy_started, state_dir)
+                bridge["reaper_pid"] = rpid
+                bridge["reaper_started"] = rstarted
+            except OSError:
+                pass
+
+        atomic_write_json(bridge_file, bridge)
+        return next_state
+
+
+def default_title(payload, state, cwd):
+    glyph = GLYPHS.get(state, "")
+    title = payload.get("conversation_title") or payload.get("title")
+    if title:
+        return f"{glyph}{title}"
+    name = Path(cwd).name if cwd else ""
+    return f"{glyph}{name} — agy" if name else f"{glyph}agy"
+
+
+def emit_title(raw_stdin, payload, state, cwd, chain_cmd):
+    if chain_cmd:
+        try:
+            r = subprocess.run(
+                ["sh", "-c", chain_cmd],
+                input=raw_stdin,
+                capture_output=True,
+                timeout=3,
+            )
+            if r.stdout:
+                sys.stdout.buffer.write(r.stdout)
+                sys.stdout.buffer.flush()
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    sys.stdout.write(default_title(payload, state, cwd) + "\n")
+    sys.stdout.flush()
+
+
+def append_debug_log(agy_pid, payload, state):
+    log_path = os.environ.get("KONSOLE_AGY_DEBUG_LOG")
+    if not log_path:
+        return
+    try:
+        with open(log_path, "a") as fd:
+            fd.write(
+                json.dumps({"ts": time.time(), "pid": agy_pid, "state": state, "payload": payload}) + "\n"
+            )
+    except OSError:
+        pass
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--reap", type=int, default=None)
+    parser.add_argument("--started", type=float, default=None)
+    parser.add_argument("--state-dir", type=Path, default=None)
+    parser.add_argument("--pid", type=int, default=None)
+    parser.add_argument("--chain", type=str, default=None)
+    args, _ = parser.parse_known_args(argv)
+
+    state_dir = args.state_dir or state_dir_default()
+    if args.reap is not None:
+        return run_reaper(args.reap, args.started, state_dir)
+
+    raw = sys.stdin.buffer.read()
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="replace")) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            payload = {}
+    except ValueError:
+        payload = {}
+
+    session_id = payload.get("conversation_id") or payload.get("session_id") or None
+    if isinstance(session_id, str):
+        session_id = session_id.strip() or None
+    else:
+        session_id = None
+
+    ws = payload.get("workspace") if isinstance(payload.get("workspace"), dict) else {}
+    cwd = ws.get("current_dir") or payload.get("cwd") or os.getcwd()
+
+    agy_pid = resolve_agy_pid(args.pid)
+    state = "none"
+    try:
+        state = update_bridge(state_dir, agy_pid, payload, session_id, cwd)
+    except Exception:  # noqa: BLE001 - never let bookkeeping break agy
+        pass
+
+    append_debug_log(agy_pid, payload, state)
+    emit_title(raw, payload, state, cwd, args.chain)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -37,12 +37,13 @@ Limits: scrollback beyond the visible screen is not exposed over D-Bus; running
 processes cannot survive a reboot, so commands are shown (or re-run with --run).
 Split panes are flattened into tabs.
 
-Optional opencode support: opencode tabs are always relaunched as
-`opencode -s <session>`, using the session the TUI is currently showing. That
-comes from the TUI plugin konsole-session-tracker.ts (installed into
-~/.config/opencode/tui-plugins by install.sh). If the plugin has no record, the
-script falls back to `-s` on the command line, then to the most recently updated
-session in that directory (reported as a guess). Without opencode, this is inert.
+Optional opencode and agy (Antigravity CLI) support: opencode tabs are always
+relaunched as `opencode -s <session>` and agy tabs as `agy --conversation <id>`,
+using the session each TUI is currently showing. That comes from the opencode
+TUI plugin (konsole-session-tracker.ts) or the agy title bridge
+(agy/konsole-bridge), both installed by install.sh. Without a tracker record,
+the script falls back to the CLI flag on argv, then to opencode's SQLite DB or
+`agy --continue`. Without opencode/agy, this is inert.
 """
 import fcntl
 import json
@@ -72,6 +73,8 @@ XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
 STATE_DIR = XDG_STATE / "konsole-state"
 DEFAULT_FILE = STATE_DIR / "session.json"
 OC_TRACKER_DIR = XDG_STATE / "opencode-tui-sessions"
+AGY_TRACKER_DIR = XDG_STATE / "agy-tui-sessions"
+AGY_SETTINGS = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR", Path.home() / ".gemini/antigravity-cli")) / "settings.json"
 PROFILE_ENV = "KONSOLE_STATE_PROFILE"
 OC_DB = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "opencode/opencode.db"
 
@@ -164,9 +167,9 @@ def argv_session(argv):
 
 
 def tracker_live(f):
-    """A tracker file belongs to a running opencode process (not a reused PID)."""
+    """A tracker file belongs to a running TUI process (not a reused PID)."""
     try:
-        pid = int(f.stem)
+        pid = int(f.name.split(".", 1)[0])
         started = proc_start_epoch(pid)
         return started is not None and f.stat().st_mtime >= started - 1
     except (OSError, ValueError):
@@ -176,15 +179,17 @@ def tracker_live(f):
 def prune_trackers():
     """Drop tracker files left by processes that are gone (a reboot skips the
     plugin's own clean-up), so the directory does not grow with every boot."""
-    if OC_TRACKER_DIR.exists():
-        for f in OC_TRACKER_DIR.glob("*.json"):
-            if not tracker_live(f):
-                f.unlink(missing_ok=True)
+    for d, patterns in ((OC_TRACKER_DIR, ("*.json",)), (AGY_TRACKER_DIR, ("*.json", "*.lock"))):
+        if d.exists():
+            for pat in patterns:
+                for f in d.glob(pat):
+                    if not tracker_live(f):
+                        f.unlink(missing_ok=True)
 
 
-def tracked_session(pid):
-    """Session reported by the TUI plugin: (found, session_id_or_None_for_home)."""
-    f = OC_TRACKER_DIR / f"{pid}.json"
+def tracked_session(pid, tracker_dir=OC_TRACKER_DIR):
+    """Session reported by a TUI tracker: (found, session_id_or_None_for_home)."""
+    f = tracker_dir / f"{pid}.json"
     try:
         started = proc_start_epoch(pid)
         if started is not None and f.stat().st_mtime < started - 1:
@@ -192,6 +197,123 @@ def tracked_session(pid):
         return True, json.loads(f.read_text()).get("sessionID")
     except (OSError, ValueError):
         return False, None
+
+
+AGY_SUBCOMMANDS = {
+    "acp", "agent", "agents", "changelog", "conversations", "help", "install",
+    "mcp", "mic-serve", "models", "plugin", "plugins", "remote-control", "update",
+}
+AGY_PRINT_FLAGS = {"-p", "--print", "--prompt"}
+AGY_VALUE_FLAGS = {
+    "--add-dir", "--agent", "--conversation", "--effort", "--input-format",
+    "--json-schema", "--log-file", "--mode", "--model", "--output-format",
+    "--print-timeout", "--project", "--prompt-interactive", "--resume",
+    "--settings", "-i", "-r",
+}
+AGY_KEEP_BOOL_FLAGS = {
+    "--remote-agent", "--remote-control", "--sandbox", "--dangerously-skip-permissions",
+}
+AGY_KEEP_VALUE_FLAGS = {
+    "--add-dir", "--agent", "--effort", "--log-file", "--mode", "--model",
+    "--project", "--settings",
+}
+
+
+def is_agy(argv):
+    """True for an interactive agy TUI session (excludes subcommands and print mode)."""
+    if not argv or Path(argv[0]).name != "agy":
+        return False
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in AGY_PRINT_FLAGS or a.startswith("--print=") or a.startswith("--prompt="):
+            return False
+        if a in ("-h", "--help", "--version"):
+            return False
+        if a == "--":
+            break
+        if a in AGY_VALUE_FLAGS:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        if a in AGY_SUBCOMMANDS:
+            return False
+        i += 1
+    return True
+
+
+def agy_argv_session(argv):
+    for i, a in enumerate(argv[1:], 1):
+        if a in ("-r", "--resume", "--conversation") and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--resume="):
+            return a.split("=", 1)[1]
+        if a.startswith("--conversation="):
+            return a.split("=", 1)[1]
+        if a.startswith("-r") and len(a) > 2:
+            return a[2:]
+    return None
+
+
+def agy_relaunch_argv(argv, sid, use_continue=False):
+    """Rebuild an interactive agy command preserving session flags, targeting `sid`."""
+    out = [argv[0]]
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-r", "--resume", "--conversation", "-i", "--prompt-interactive"):
+            i += 2
+            continue
+        if a.startswith(("--resume=", "--conversation=", "--prompt-interactive=", "-r", "-i")) and a not in AGY_KEEP_BOOL_FLAGS:
+            if a.startswith(("--resume=", "--conversation=", "--prompt-interactive=")) or (len(a) > 2 and a[:2] in ("-r", "-i")):
+                i += 1
+                continue
+        if a in ("-c", "--continue", "--new-project"):
+            i += 1
+            continue
+        if a in AGY_KEEP_BOOL_FLAGS:
+            out.append(a)
+            i += 1
+            continue
+        if a in AGY_KEEP_VALUE_FLAGS and i + 1 < len(argv):
+            out.extend((a, argv[i + 1]))
+            i += 2
+            continue
+        if any(a.startswith(f + "=") for f in AGY_KEEP_VALUE_FLAGS):
+            out.append(a)
+            i += 1
+            continue
+        i += 1
+    if sid:
+        out.extend(("--conversation", sid))
+    elif use_continue:
+        out.append("--continue")
+    return out
+
+
+def resolve_agy_tabs(pending, quiet=False):
+    """pending: list of (tab, pid, argv). Sets tab['command'] to reopen the right agy conversation."""
+    for tab, pid, argv in pending:
+        found, sid = tracked_session(pid, AGY_TRACKER_DIR)
+        if found:
+            source = "bridge"
+            cmd = agy_relaunch_argv(argv, sid)
+        elif agy_argv_session(argv):
+            sid, source = agy_argv_session(argv), "argv"
+            cmd = agy_relaunch_argv(argv, sid)
+        else:
+            sid, source = None, "continue"
+            cmd = agy_relaunch_argv(argv, None, use_continue=True)
+            quiet or print(
+                f"warning: no tracker record for agy in {tab['cwd']}; "
+                "using --continue (restart agy to load the title bridge)",
+                file=sys.stderr,
+            )
+        tab["agy"] = {"session": sid, "source": source}
+        tab["command"] = shlex.join(cmd)
+        tab["autorun"] = True
 
 
 def open_db():
@@ -392,6 +514,7 @@ def save_locked(file, quiet):
 
     windows = []
     opencode_tabs = []
+    agy_tabs = []
     for svc in services():
         for wpath in object_paths(svc, "/Windows"):
             current = q(svc, wpath, W + "currentSession")
@@ -425,6 +548,10 @@ def save_locked(file, quiet):
                     tab["screen"] = None
                     screen.unlink()
                     opencode_tabs.append((tab, fg_pid, argv))
+                elif is_agy(argv):
+                    tab["screen"] = None
+                    screen.unlink()
+                    agy_tabs.append((tab, fg_pid, argv))
                 tabs.append(tab)
             if tabs:
                 pid = svc.rsplit("-", 1)[-1]
@@ -437,6 +564,7 @@ def save_locked(file, quiet):
         return
 
     resolve_opencode_tabs(opencode_tabs, quiet)
+    resolve_agy_tabs(agy_tabs, quiet)
     prune_trackers()
     kwin = kwin_windows()
     if kwin:
@@ -1055,9 +1183,11 @@ def restore_locked(file, run):
             screen_copy = script.with_suffix(".screen")
             tab["screen"] = str(screen_copy) if screen_copy.exists() else None
             oc = tab.get("opencode")
+            agy = tab.get("agy")
             print(f"  window {wi} tab {ti}: {tab['cwd']}"
                   + (f"  opencode={oc['session'] or 'home'} ({oc['source']})" if oc else "")
-                  + (f"  cmd={tab['command']!r}" if tab.get("command") and not oc else ""))
+                  + (f"  agy={agy['session'] or ('continue' if agy['source'] == 'continue' else 'home')} ({agy['source']})" if agy else "")
+                  + (f"  cmd={tab['command']!r}" if tab.get("command") and not oc and not agy else ""))
             fields = [f"workdir: {tab['cwd']}", f"command: /bin/sh {shlex.quote(str(script))}"]
             if tab.get("profile"):
                 fields.append(f"profile: {tab['profile']}")
@@ -1108,7 +1238,9 @@ def restore_locked(file, run):
 def tab_key(tab):
     """What must survive a restore. Plain commands are only shown, not re-run."""
     oc = tab.get("opencode")
-    return (tab["cwd"], tab.get("profile"), ("opencode", oc["session"]) if oc else None)
+    agy = tab.get("agy")
+    tui = ("opencode", oc["session"]) if oc else (("agy", agy["session"]) if agy else None)
+    return (tab["cwd"], tab.get("profile"), tui)
 
 
 def screen_restored(expected_tab, actual_tab):
@@ -1151,8 +1283,17 @@ def verify(expected_file, actual_file):
         for ti, (e, a) in enumerate(zip(ew["tabs"], aw["tabs"])):
             issues = []
             if tab_key(e) != tab_key(a):
-                issues.append(f"expected {tab_key(e)}, found {tab_key(a)}"
-                              + (f" (source {a['opencode']['source']})" if a.get("opencode") else ""))
+                # An untracked agy tab restored via `--continue` has no expected session ID;
+                # matching cwd + profile + agy is all we can verify for it.
+                if (e.get("agy") and e["agy"].get("source") == "continue"
+                        and a.get("agy") and e["cwd"] == a["cwd"] and e.get("profile") == a.get("profile")):
+                    print(f"verify: note: window {wi} tab {ti} ({e['cwd']}) agy --continue opened "
+                          f"{a['agy'].get('session') or 'home'} (source {a['agy'].get('source')})")
+                else:
+                    src = (a["opencode"]["source"] if a.get("opencode")
+                           else (a["agy"]["source"] if a.get("agy") else None))
+                    issues.append(f"expected {tab_key(e)}, found {tab_key(a)}"
+                                  + (f" (source {src})" if src else ""))
             if e.get("current") and not a.get("current"):
                 # Konsole reports the active tab only for a focused window, so this
                 # can be a stale readback rather than a wrong tab: note, not FAIL.
@@ -1332,6 +1473,24 @@ def doctor():
         tracked = [f for f in OC_TRACKER_DIR.glob("*.json") if tracker_live(f)] if OC_TRACKER_DIR.exists() else []
         check("WARN", "opencode session tracker plugin reporting", bool(tracked),
               f"{len(tracked)} running instance(s)", "restart opencode after installing the plugin")
+    if shutil.which("agy"):
+        bridge_ok = False
+        try:
+            cfg = json.loads(AGY_SETTINGS.read_text())
+            title = cfg.get("title") if isinstance(cfg, dict) else None
+            bridge_ok = (isinstance(title, dict)
+                         and title.get("enabled", True) is not False
+                         and "konsole-bridge" in str(title.get("command", "")))
+        except (OSError, ValueError):
+            pass
+        check("WARN", "agy Konsole title bridge configured", bridge_ok,
+              str(AGY_SETTINGS) if bridge_ok else "", "re-run install.sh to register konsole-bridge")
+        tracked = [
+            f for f in AGY_TRACKER_DIR.glob("*.json")
+            if not f.name.endswith(".bridge.json") and tracker_live(f)
+        ] if AGY_TRACKER_DIR.exists() else []
+        check("WARN", "agy session bridge reporting", bool(tracked),
+              f"{len(tracked)} running instance(s)", "restart agy after installing the title bridge")
     for tool in ("spectacle", "magick", "kscreen-doctor"):
         check("INFO", f"{tool} (only for --evidence)", bool(shutil.which(tool)))
 
