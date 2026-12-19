@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install konsole-session-restore for the current user (no root needed).
 #
-#   ./install.sh [--bin-dir DIR] [--no-opencode] [--no-agy]
+#   ./install.sh [--bin-dir DIR] [--no-opencode] [--no-agy] [--no-pi]
 #
 # Safe to re-run: existing settings are merged, not overwritten, and every change
 # is recorded in a manifest that uninstall.sh uses to undo exactly that.
@@ -11,12 +11,15 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 WITH_OPENCODE=auto
 WITH_AGY=auto
+WITH_PI=auto
+PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --bin-dir) BIN_DIR="$2"; shift 2 ;;
         --no-opencode) WITH_OPENCODE=no; shift ;;
         --no-agy) WITH_AGY=no; shift ;;
+        --no-pi) WITH_PI=no; shift ;;
         -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -60,6 +63,9 @@ fi
 if [[ "$WITH_AGY" == auto ]]; then
     if command -v agy >/dev/null || [[ -d "${AGY_DIR}" ]]; then WITH_AGY=yes; else WITH_AGY=no; fi
 fi
+if [[ "$WITH_PI" == auto ]]; then
+    if command -v pi >/dev/null || [[ -d "$PI_AGENT_DIR" ]]; then WITH_PI=yes; else WITH_PI=no; fi
+fi
 
 # --- Files -----------------------------------------------------------------------
 mkdir -p "$BIN_DIR" "$UNIT_DIR" "$AUTOSTART_DIR" "$STATE"
@@ -72,7 +78,8 @@ sed "s|@BIN@|${BIN}|g" "${REPO}/autostart/konsole-state-restore.desktop" \
 say "installed ${BIN}, systemd timer, logout watcher and login autostart entry"
 
 # --- Settings merges (recorded in the manifest) -----------------------------------
-WITH_OPENCODE="$WITH_OPENCODE" WITH_AGY="$WITH_AGY" AGY_DIR="$AGY_DIR" CONFIG="$CONFIG" REPO="$REPO" BIN="$BIN" MANIFEST="$MANIFEST" \
+WITH_OPENCODE="$WITH_OPENCODE" WITH_AGY="$WITH_AGY" AGY_DIR="$AGY_DIR" WITH_PI="$WITH_PI" PI_AGENT_DIR="$PI_AGENT_DIR" \
+CONFIG="$CONFIG" REPO="$REPO" BIN="$BIN" MANIFEST="$MANIFEST" \
 UNIT_DIR="$UNIT_DIR" AUTOSTART_DIR="$AUTOSTART_DIR" python3 - <<'PY'
 import json, os, re, shlex, shutil, subprocess
 from pathlib import Path
@@ -202,6 +209,21 @@ if env["WITH_AGY"] == "yes":
             + (" (chaining existing title command)" if chain_cmd else "")
             + " (restart agy instances to load it)"
         )
+
+# Optional pi extensions: session tracker (used by restore) and agent status
+# glyph in the tab title. Pi auto-discovers *.ts files in <agentDir>/extensions/.
+if env["WITH_PI"] == "yes":
+    ext_dir = Path(env["PI_AGENT_DIR"]) / "extensions"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    pi_installed = list(manifest.get("pi_extensions", []))
+    for name, label in (("konsole-session-tracker.ts", "session tracker"),
+                        ("konsole-agent-status.ts", "agent status")):
+        dest = ext_dir / name
+        shutil.copyfile(Path(env["REPO"]) / "pi" / name, dest)
+        if str(dest) not in pi_installed:
+            pi_installed.append(str(dest))
+        print(f"installed pi {label} extension (run /reload or restart pi to load it)")
+    manifest["pi_extensions"] = pi_installed
 
 manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
 PY

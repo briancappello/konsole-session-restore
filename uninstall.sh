@@ -4,7 +4,7 @@
 #   ./uninstall.sh [--purge]
 #
 # --purge also deletes saved snapshots (~/.local/state/konsole-state) and the
-# opencode/agy tracker state; without it they are kept.
+# opencode/agy/pi tracker state; without it they are kept.
 set -euo pipefail
 
 PURGE=no
@@ -82,14 +82,17 @@ agy_bridge = m.get("agy_bridge")
 if agy_bridge:
     Path(agy_bridge).unlink(missing_ok=True)
     print(f"removed {agy_bridge}")
+for ext in m.get("pi_extensions", []):
+    Path(ext).unlink(missing_ok=True)
+    print(f"removed {ext}")
 PY
 
 systemctl --user daemon-reload
 rm -f "$MANIFEST"
 if [[ "$PURGE" == yes ]]; then
-    rm -rf "$STATE" "${STATE_ROOT}/opencode-tui-sessions" "${STATE_ROOT}/agy-tui-sessions"
+    rm -rf "$STATE" "${STATE_ROOT}/opencode-tui-sessions" "${STATE_ROOT}/agy-tui-sessions" "${STATE_ROOT}/pi-tui-sessions"
     echo "deleted saved snapshots"
 else
     echo "kept saved snapshots in ${STATE} (use --purge to delete)"
 fi
-echo "Uninstalled. Running opencode/agy instances keep their integration until restarted."
+echo "Uninstalled. Running opencode/agy/pi instances keep their integration until restarted or reloaded."
