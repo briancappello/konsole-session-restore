@@ -17,6 +17,7 @@ A snapshot is recorded when you log out, restart or shut down, before any window
 | Split panes | As tabs | Each pane becomes a tab. |
 | opencode sessions | Yes | Optional. Each opencode tab opens the session that it showed. |
 | Antigravity CLI (`agy`) sessions | Yes | Optional. Each `agy` tab opens the conversation that it showed. |
+| pi sessions | Yes | Optional. Each `pi` tab opens the session that it showed. |
 | Virtual desktop, monitor, size, maximized state | Yes | For Konsole and for other applications, for example Firefox and JetBrains IDEs. |
 
 ## Requirements
@@ -28,6 +29,7 @@ A snapshot is recorded when you log out, restart or shut down, before any window
 - The Python `dbus` module (`python3-dbus` or `python-dbus`). Without it, the tool does not move windows. Konsole windows and tabs are still restored.
 - Optional: opencode 2, for the opencode features. For opencode 1, use the tag `opencode-v1`.
 - Optional: Antigravity CLI (`agy`), for the `agy` session restore and tab status features.
+- Optional: `pi`, for the `pi` session restore and tab status features.
 - Optional: `spectacle`, ImageMagick and `kscreen-doctor`, for `--evidence` only.
 
 The tool is tested on Plasma 6.7 with Wayland. X11 sessions are not tested.
@@ -42,7 +44,7 @@ The tool is tested on Plasma 6.7 with Wayland. X11 sessions are not tested.
    ```
 
 3. Read the output of `konsole-state doctor` at the end. Each `FAIL` line tells you what is missing.
-4. If you use opencode or `agy`, restart each running instance. The plugins / title bridge load only at start.
+4. If you use opencode or `agy`, restart each running instance. If you use `pi`, run `/reload` (or restart) in each running instance. The plugins, extensions and title bridge load only at start or reload.
 
 The installer writes these files:
 
@@ -51,6 +53,7 @@ The installer writes these files:
 - `~/.config/autostart/konsole-state-restore.desktop`
 - `~/.config/opencode/tui-plugins/konsole-session-tracker/tui.ts` and `konsole-agent-status/tui.ts`, and an entry for each directory in the `plugins` list of `~/.config/opencode/cli.json` (only if opencode is installed). opencode ignores an entry that points to a single file.
 - `~/.gemini/antigravity-cli/konsole-bridge`, and a `title` command entry in `~/.gemini/antigravity-cli/settings.json` (only if `agy` is installed). If you already have a custom `title` command configured, the bridge chains it via `--chain` and `uninstall.sh` restores your original setting.
+- `~/.pi/agent/extensions/konsole-session-tracker.ts` and `konsole-agent-status.ts` (only if `pi` is installed).
 
 The installer also adds Konsole to `excludeApps` in `ksmserverrc`. This is the System Settings field "Applications to be excluded from sessions". Without it, Plasma opens an extra empty Konsole window at login. The installer keeps the applications that you already excluded.
 
@@ -59,6 +62,7 @@ Options:
 - `--bin-dir DIR` installs the script into `DIR` instead of `~/.local/bin`.
 - `--no-opencode` skips the opencode plugins.
 - `--no-agy` skips the `agy` title bridge.
+- `--no-pi` skips the `pi` extensions.
 
 You can run the installer again. It does not add duplicate entries.
 
@@ -123,8 +127,12 @@ If no rule gives a match, the window stays where it is. The script looks for new
 **opencode tab status.** A second plugin shows the state of each opencode tab as a mark at the start of the tab title: 🟡 the agent works, 🔵 the agent is free but background work it started (a subagent or a shell command) still runs, 🔴 the agent waits for you (a permission or a question, also from a subagent), 🟢 the agent is done. The plugin restores the original tab title when opencode stops.
 
 **Antigravity CLI (`agy`).** The `agy/konsole-bridge` script is registered as `agy`'s custom `title` command in `~/.gemini/antigravity-cli/settings.json`. On each state update it receives `agy`'s JSON session payload on stdin and does both jobs:
-- Writes the active `conversation_id` to `~/.local/state/agy-tui-sessions/<pid>.json` so `konsole-state` reopens each `agy` tab with `agy --conversation <id>` (preserving flags such as `--project`, `--remote-agent`, `--mode` and `--model`, and falling back to `-r`/`--conversation` on `argv` or `agy --continue` if no tracker record exists).
+- Writes the active `conversation_id` to `~/.local/state/agy-tui-sessions/<pid>.json` so `konsole-state` reopens each `agy` tab with `agy --conversation <id>` (preserving flags such as `--project`, `--remote-agent`, `--mode` and `--model`, and falling back to live `flock` ownership on `~/.gemini/antigravity-cli/presence/*.lock`, then `-r`/`--conversation` on `argv`, then `agy --continue` if no tracker record exists).
 - Prepends the same status glyphs (🟡 working / tool use, 🔵 background tasks or subagents, 🔴 reviewing / authenticating / waiting / error, 🟢 done) to the Konsole tab title format over D-Bus. Because `agy` has no exit hook, the bridge starts a detached per-PID reaper (using Linux `pidfd`) that restores the original tab title format and removes its state files as soon as `agy` exits. Set `KONSOLE_AGY_DEBUG_LOG=/path/to/log.jsonl` if you want to inspect raw payloads from `agy`.
+
+**pi.** Two extensions in `~/.pi/agent/extensions/` handle session restore and tab status:
+- `konsole-session-tracker.ts` records the active session file and ID in `~/.local/state/pi-tui-sessions/<pid>.json` (empty sessions record `null`). `konsole-state` reopens each tab with `pi --session <file>`. If no tracker record exists, it falls back to `--session` on `argv`, then to the newest unclaimed session `.jsonl` for the tab's working directory.
+- `konsole-agent-status.ts` prepends the same status glyphs (🟡 working, 🔵 tools/background work still running after settling, 🔴 UI prompt or `herdr:blocked`, 🟢 done) to the Konsole tab title format over D-Bus and restores the original format on shutdown.
 
 ## Troubleshooting
 
