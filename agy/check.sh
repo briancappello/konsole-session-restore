@@ -164,6 +164,12 @@ try:
     assert not ks.is_agy(["agy", "conversations", "list"])
     assert not ks.is_agy(["agy", "acp"])
     assert not ks.is_agy(["agy", "--help"])
+    assert not ks.is_agy(["agy", "server"])
+    assert not ks.is_agy(["agy", "agentview"])
+    assert not ks.is_agy(["agy", "login"])
+    assert not ks.is_agy(["agy", "usage"])
+    assert not ks.is_agy(["agy", "--hub"])
+    assert not ks.is_agy(["agy", "--output-format", "json", "--print-timeout", "15s", "-p", "/usage"])
     assert not ks.is_agy(["opencode"])
 
     assert ks.agy_argv_session(["agy", "-r", "c1"]) == "c1"
@@ -181,13 +187,42 @@ try:
     t_bridge = {"cwd": "/tmp/proj", "profile": "Default"}
     t_argv = {"cwd": "/tmp/proj", "profile": "Default"}
     t_cont = {"cwd": "/tmp/proj", "profile": "Default"}
+    t_pres = {"cwd": "/tmp/proj", "profile": "Default"}
+    t_pres_child = {"cwd": "/tmp/proj", "profile": "Default"}
+    pres_dir = Path(os.environ["XDG_STATE_HOME"]) / "agy-presence"
+    pres_dir.mkdir()
+    lock_p = pres_dir / "pres-root.lock"
+    lock_c = pres_dir / "pres-child.lock"
+    lock_p.touch()
+    lock_c.touch()
+    import sqlite3
+    sum_db = Path(os.environ["XDG_STATE_HOME"]) / "conversation_summaries.db"
+    with sqlite3.connect(sum_db) as db:
+        db.execute("CREATE TABLE conversation_summaries (conversation_id text primary key, parent_conversation_id text not null default '')")
+        db.execute("CREATE TABLE conversation_parents (conversation_id text primary key, parent_id text not null)")
+        db.execute("INSERT INTO conversation_summaries VALUES ('pres-root', '')")
+        db.execute("INSERT INTO conversation_summaries VALUES ('pres-child', 'pres-root')")
+        db.commit()
+    locks_file = Path(os.environ["XDG_STATE_HOME"]) / "locks"
+    locks_file.write_text(
+        f"1: FLOCK ADVISORY WRITE {pid} 00:00:{lock_p.stat().st_ino} 0 EOF\n"
+        f"2: FLOCK ADVISORY WRITE 999997 00:00:{lock_p.stat().st_ino} 0 EOF\n"
+        f"3: FLOCK ADVISORY WRITE 999996 00:00:{lock_c.stat().st_ino} 0 EOF\n"
+    )
     ks.resolve_agy_tabs([
         (t_bridge, pid, ["agy", "--model", "pro"]),
+        (t_pres, 999997, ["agy"]),
+        (t_pres_child, 999996, ["agy"]),
         (t_argv, 999999, ["agy", "--resume", "from-argv"]),
         (t_cont, 999998, ["agy"]),
-    ], quiet=True)
+    ], quiet=True, presence_dir=pres_dir, db_path=sum_db, locks_path=str(locks_file))
+    # Bridge tracker wins over presence lock when both exist.
     assert t_bridge["agy"] == {"session": "conv-1", "source": "bridge"}, t_bridge
     assert t_bridge["command"] == "agy --model pro --conversation conv-1" and t_bridge["autorun"] is True
+    assert t_pres["agy"] == {"session": "pres-root", "source": "presence"}, t_pres
+    assert t_pres["command"] == "agy --conversation pres-root" and t_pres["autorun"] is True
+    assert t_pres_child["agy"] == {"session": "pres-root", "source": "presence"}, t_pres_child
+    assert t_pres_child["command"] == "agy --conversation pres-root" and t_pres_child["autorun"] is True
     assert t_argv["agy"] == {"session": "from-argv", "source": "argv"}, t_argv
     assert t_argv["command"] == "agy --conversation from-argv" and t_argv["autorun"] is True
     assert t_cont["agy"] == {"session": None, "source": "continue"}, t_cont

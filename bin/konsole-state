@@ -79,7 +79,10 @@ OC_TRACKER_DIR = XDG_STATE / "opencode-tui-sessions"
 PI_TRACKER_DIR = XDG_STATE / "pi-tui-sessions"
 PI_AGENT_DIR = Path(os.environ.get("PI_CODING_AGENT_DIR", Path.home() / ".pi/agent"))
 AGY_TRACKER_DIR = XDG_STATE / "agy-tui-sessions"
-AGY_SETTINGS = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR", Path.home() / ".gemini/antigravity-cli")) / "settings.json"
+AGY_DATA_DIR = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR", Path.home() / ".gemini/antigravity-cli"))
+AGY_SETTINGS = AGY_DATA_DIR / "settings.json"
+AGY_PRESENCE_DIR = AGY_DATA_DIR / "presence"
+AGY_SUMMARIES_DB = AGY_DATA_DIR / "conversation_summaries.db"
 PROFILE_ENV = "KONSOLE_STATE_PROFILE"
 OC_DB = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "opencode/opencode.db"
 
@@ -368,15 +371,16 @@ def resolve_pi_tabs(pending, quiet=False, tracker_dir=None, agent_dir=None):
 
 
 AGY_SUBCOMMANDS = {
-    "acp", "agent", "agents", "changelog", "conversations", "help", "install",
-    "mcp", "mic-serve", "models", "plugin", "plugins", "remote-control", "update",
+    "acp", "agent", "agents", "agentview", "changelog", "conversations", "help",
+    "install", "login", "logout", "mcp", "mic-serve", "models", "plugin",
+    "plugins", "remote-control", "server", "update", "usage",
 }
 AGY_PRINT_FLAGS = {"-p", "--print", "--prompt"}
 AGY_VALUE_FLAGS = {
-    "--add-dir", "--agent", "--conversation", "--effort", "--input-format",
-    "--json-schema", "--log-file", "--mode", "--model", "--output-format",
-    "--print-timeout", "--project", "--prompt-interactive", "--resume",
-    "--settings", "-i", "-r",
+    "--add-dir", "--agent", "--conversation", "--effort", "--hub-port",
+    "--input-format", "--json-schema", "--log-file", "--mode", "--model",
+    "--output-format", "--print-timeout", "--project", "--prompt-interactive",
+    "--resume", "--settings", "-i", "-r",
 }
 AGY_KEEP_BOOL_FLAGS = {
     "--remote-agent", "--remote-control", "--sandbox", "--dangerously-skip-permissions",
@@ -396,7 +400,7 @@ def is_agy(argv):
         a = argv[i]
         if a in AGY_PRINT_FLAGS or a.startswith("--print=") or a.startswith("--prompt="):
             return False
-        if a in ("-h", "--help", "--version"):
+        if a in ("--hub", "-h", "--help", "--version") or a.startswith("--hub="):
             return False
         if a == "--":
             break
@@ -461,27 +465,121 @@ def agy_relaunch_argv(argv, sid, use_continue=False):
     return out
 
 
-def resolve_agy_tabs(pending, quiet=False):
+def agy_presence_map(presence_dir=None, locks_path="/proc/locks"):
+    """Map live agy PID -> active conversation ID via flock ownership on presence/*.lock."""
+    pdir = Path(presence_dir) if presence_dir is not None else AGY_PRESENCE_DIR
+    if not pdir.is_dir():
+        return {}
+    inode_to_pids = {}
+    try:
+        for line in Path(locks_path).read_text().splitlines():
+            parts = line.split()
+            if len(parts) < 6:
+                continue
+            try:
+                pid = int(parts[4])
+            except ValueError:
+                continue
+            inode = parts[5].split(":")[-1]
+            inode_to_pids.setdefault(inode, set()).add(pid)
+    except OSError:
+        return {}
+    best = {}  # pid -> (mtime, cid)
+    try:
+        lock_files = list(pdir.glob("*.lock"))
+    except OSError:
+        return {}
+    for f in lock_files:
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        pids = inode_to_pids.get(str(st.st_ino))
+        if not pids:
+            continue
+        cid = f.stem
+        for pid in pids:
+            prev = best.get(pid)
+            if prev is None or st.st_mtime > prev[0]:
+                best[pid] = (st.st_mtime, cid)
+    return {pid: cid for pid, (_mtime, cid) in best.items()}
+
+
+def open_agy_db(db_path=None):
+    path = Path(db_path) if db_path is not None else AGY_SUMMARIES_DB
+    if not path.exists():
+        return None
+    try:
+        return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+    except sqlite3.Error:
+        return None
+
+
+def agy_root_conversation(db, cid):
+    """Walk parent links in agy's summaries DB to the top-level conversation ID."""
+    if not db or not cid:
+        return cid
+    cur = cid
+    for _ in range(20):
+        parent = None
+        try:
+            row = db.execute(
+                "select parent_conversation_id from conversation_summaries where conversation_id = ?",
+                (cur,),
+            ).fetchone()
+            if row and row[0]:
+                parent = row[0]
+        except sqlite3.Error:
+            pass
+        if not parent:
+            try:
+                row = db.execute(
+                    "select parent_id from conversation_parents where conversation_id = ?",
+                    (cur,),
+                ).fetchone()
+                if row and row[0]:
+                    parent = row[0]
+            except sqlite3.Error:
+                pass
+        if not parent:
+            break
+        cur = parent
+    return cur
+
+
+def resolve_agy_tabs(pending, quiet=False, presence_dir=None, db_path=None, locks_path="/proc/locks"):
     """pending: list of (tab, pid, argv). Sets tab['command'] to reopen the right agy conversation."""
-    for tab, pid, argv in pending:
-        found, sid = tracked_session(pid, AGY_TRACKER_DIR)
-        if found:
-            source = "bridge"
-            cmd = agy_relaunch_argv(argv, sid)
-        elif agy_argv_session(argv):
-            sid, source = agy_argv_session(argv), "argv"
-            cmd = agy_relaunch_argv(argv, sid)
-        else:
-            sid, source = None, "continue"
-            cmd = agy_relaunch_argv(argv, None, use_continue=True)
-            quiet or print(
-                f"warning: no tracker record for agy in {tab['cwd']}; "
-                "using --continue (restart agy to load the title bridge)",
-                file=sys.stderr,
-            )
-        tab["agy"] = {"session": sid, "source": source}
-        tab["command"] = shlex.join(cmd)
-        tab["autorun"] = True
+    if not pending:
+        return
+    presence = agy_presence_map(presence_dir=presence_dir, locks_path=locks_path)
+    db = open_agy_db(db_path=db_path)
+    try:
+        for tab, pid, argv in pending:
+            found, sid = tracked_session(pid, AGY_TRACKER_DIR)
+            if found:
+                source = "bridge"
+                cmd = agy_relaunch_argv(argv, sid)
+            elif pid in presence:
+                sid = agy_root_conversation(db, presence[pid])
+                source = "presence"
+                cmd = agy_relaunch_argv(argv, sid)
+            elif agy_argv_session(argv):
+                sid, source = agy_argv_session(argv), "argv"
+                cmd = agy_relaunch_argv(argv, sid)
+            else:
+                sid, source = None, "continue"
+                cmd = agy_relaunch_argv(argv, None, use_continue=True)
+                quiet or print(
+                    f"warning: no tracker record for agy in {tab['cwd']}; "
+                    "using --continue (restart agy to load the title bridge)",
+                    file=sys.stderr,
+                )
+            tab["agy"] = {"session": sid, "source": source}
+            tab["command"] = shlex.join(cmd)
+            tab["autorun"] = True
+    finally:
+        if db is not None:
+            db.close()
 
 
 def open_db():
