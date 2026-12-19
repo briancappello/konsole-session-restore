@@ -37,24 +37,27 @@ Limits: scrollback beyond the visible screen is not exposed over D-Bus; running
 processes cannot survive a reboot, so commands are shown (or re-run with --run).
 Split panes are flattened into tabs.
 
-Optional opencode and agy (Antigravity CLI) support: opencode tabs are always
-relaunched as `opencode -s <session>` and agy tabs as `agy --conversation <id>`,
-using the session each TUI is currently showing. That comes from the opencode
-TUI plugin (konsole-session-tracker.ts) or the agy title bridge
-(agy/konsole-bridge), both installed by install.sh. Without a tracker record,
-the script falls back to the CLI flag on argv, then to opencode's SQLite DB or
-`agy --continue`. Without opencode/agy, this is inert.
+Optional opencode, agy (Antigravity CLI), and pi support: opencode tabs are
+always relaunched as `opencode -s <session>`, agy tabs as
+`agy --conversation <id>`, and pi tabs as `pi --session <file_or_id>`, using
+the session each TUI is currently showing. That comes from the opencode TUI
+plugin (konsole-session-tracker.ts), the agy title bridge (agy/konsole-bridge),
+or the pi extension (konsole-session-tracker.ts), all installed by install.sh.
+Without a tracker record, the script falls back to the CLI flag on argv, then
+to opencode's SQLite DB, agy's presence locks / `agy --continue`, or pi's
+newest session file for the tab's directory. Without them, this is inert.
 """
 import fcntl
 import json
 import os
+import re
 import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 def find_qdbus():
@@ -73,6 +76,8 @@ XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
 STATE_DIR = XDG_STATE / "konsole-state"
 DEFAULT_FILE = STATE_DIR / "session.json"
 OC_TRACKER_DIR = XDG_STATE / "opencode-tui-sessions"
+PI_TRACKER_DIR = XDG_STATE / "pi-tui-sessions"
+PI_AGENT_DIR = Path(os.environ.get("PI_CODING_AGENT_DIR", Path.home() / ".pi/agent"))
 AGY_TRACKER_DIR = XDG_STATE / "agy-tui-sessions"
 AGY_SETTINGS = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR", Path.home() / ".gemini/antigravity-cli")) / "settings.json"
 PROFILE_ENV = "KONSOLE_STATE_PROFILE"
@@ -179,7 +184,11 @@ def tracker_live(f):
 def prune_trackers():
     """Drop tracker files left by processes that are gone (a reboot skips the
     plugin's own clean-up), so the directory does not grow with every boot."""
-    for d, patterns in ((OC_TRACKER_DIR, ("*.json",)), (AGY_TRACKER_DIR, ("*.json", "*.lock"))):
+    for d, patterns in (
+        (OC_TRACKER_DIR, ("*.json",)),
+        (PI_TRACKER_DIR, ("*.json",)),
+        (AGY_TRACKER_DIR, ("*.json", "*.lock")),
+    ):
         if d.exists():
             for pat in patterns:
                 for f in d.glob(pat):
@@ -197,6 +206,165 @@ def tracked_session(pid, tracker_dir=OC_TRACKER_DIR):
         return True, json.loads(f.read_text()).get("sessionID")
     except (OSError, ValueError):
         return False, None
+
+
+PI_SUBCOMMANDS = {"install", "remove", "uninstall", "update", "list", "config", "auth", "mcp"}
+PI_VALUE_FLAGS = {
+    "--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt",
+    "--mode", "--session", "--session-id", "--fork", "--session-dir", "--agent-dir",
+    "--name", "-n", "--models", "--thinking", "--tools", "-t", "--exclude-tools", "-xt",
+    "--extension", "-e",
+}
+
+
+def is_pi(argv):
+    """True for an interactive pi TUI process (excludes print/json/rpc and subcommands)."""
+    if not argv or Path(argv[0]).name != "pi":
+        return False
+    args = argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break
+        if a in ("-p", "--print", "--export", "--list-models", "-h", "--help", "-v", "--version"):
+            return False
+        if a.startswith("--mode="):
+            if a.split("=", 1)[1] in ("json", "rpc"):
+                return False
+            i += 1
+            continue
+        if a == "--mode":
+            if i + 1 < len(args) and args[i + 1] in ("json", "rpc"):
+                return False
+            i += 2
+            continue
+        if a in PI_VALUE_FLAGS:
+            i += 2
+            continue
+        if any(a.startswith(f + "=") for f in PI_VALUE_FLAGS if f.startswith("--")):
+            i += 1
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        if a in PI_SUBCOMMANDS:
+            return False
+        break
+    return True
+
+
+def argv_pi_session(argv):
+    """Returns (found, session_ref_or_None) from pi command-line arguments."""
+    args = argv[1:]
+    if "--no-session" in args:
+        return True, None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break
+        if a in ("--session", "--session-id") and i + 1 < len(args):
+            return True, args[i + 1]
+        if a.startswith("--session="):
+            return True, a.split("=", 1)[1]
+        if a.startswith("--session-id="):
+            return True, a.split("=", 1)[1]
+        i += 1
+    return False, None
+
+
+def tracked_pi_session(pid, tracker_dir=None):
+    """Session reported by the pi extension: (found, session_id, session_file)."""
+    f = (tracker_dir or PI_TRACKER_DIR) / f"{pid}.json"
+    try:
+        started = proc_start_epoch(pid)
+        if started is not None and f.stat().st_mtime < started - 1:
+            return False, None, None  # stale file from an earlier process with the same PID
+        data = json.loads(f.read_text())
+        sid = data.get("sessionID")
+        sfile = data.get("sessionFile")
+        if sfile:
+            if Path(sfile).exists():
+                return True, sid, sfile
+            return True, None, None
+        return True, None, None
+    except (OSError, ValueError):
+        return False, None, None
+
+
+def pi_session_dir_for_cwd(cwd, agent_dir=None):
+    resolved = str(Path(cwd).resolve())
+    safe = "--" + re.sub(r"[/\\:]", "-", resolved.lstrip("/\\")) + "--"
+    return (agent_dir or PI_AGENT_DIR) / "sessions" / safe
+
+
+def guess_pi_session(cwd, claimed, agent_dir=None):
+    """Newest unclaimed pi session .jsonl in the directory encoded for cwd."""
+    sdir = pi_session_dir_for_cwd(cwd, agent_dir)
+    if not sdir.is_dir():
+        return None, None
+    try:
+        files = sorted(sdir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return None, None
+    for path in files:
+        sfile = str(path)
+        if sfile in claimed:
+            continue
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                first = fh.readline()
+            header = json.loads(first)
+        except (OSError, ValueError):
+            continue
+        if header.get("type") != "session":
+            continue
+        sid = header.get("id")
+        if sid and sid in claimed:
+            continue
+        return sid, sfile
+    return None, None
+
+
+def resolve_pi_tabs(pending, quiet=False, tracker_dir=None, agent_dir=None):
+    """pending: list of (tab, pid, argv). Sets tab['command'] to reopen the right pi session."""
+    claimed = set()
+    unresolved = []
+    for tab, pid, argv in pending:
+        found, sid, sfile = tracked_pi_session(pid, tracker_dir=tracker_dir)
+        source = "plugin" if found else None
+        if not found:
+            argv_found, ref = argv_pi_session(argv)
+            if argv_found:
+                source = "argv"
+                if ref and Path(ref).exists():
+                    sid, sfile = None, ref
+                else:
+                    sid, sfile = ref, None
+        if source:
+            if sfile:
+                claimed.add(sfile)
+            if sid:
+                claimed.add(sid)
+            tab["pi"] = {"session": sid, "file": sfile, "source": source}
+        else:
+            unresolved.append((tab, argv))
+    for tab, _argv in unresolved:
+        sid, sfile = guess_pi_session(tab["cwd"], claimed, agent_dir=agent_dir)
+        if sfile:
+            claimed.add(sfile)
+        if sid:
+            claimed.add(sid)
+        tab["pi"] = {"session": sid, "file": sfile, "source": "guess"}
+        if not quiet:
+            print(f"warning: no tracker record for pi in {tab['cwd']}; "
+                  f"guessed {sid or sfile or 'new session'} (run /reload or restart pi to load the extension)",
+                  file=sys.stderr)
+    for tab, _pid, argv in pending:
+        target = tab["pi"]["file"] or tab["pi"]["session"]
+        tab["command"] = shlex.join([argv[0]] + (["--session", target] if target else []))
+        tab["autorun"] = True
 
 
 AGY_SUBCOMMANDS = {
@@ -514,6 +682,7 @@ def save_locked(file, quiet):
 
     windows = []
     opencode_tabs = []
+    pi_tabs = []
     agy_tabs = []
     for svc in services():
         for wpath in object_paths(svc, "/Windows"):
@@ -548,6 +717,10 @@ def save_locked(file, quiet):
                     tab["screen"] = None
                     screen.unlink()
                     opencode_tabs.append((tab, fg_pid, argv))
+                elif is_pi(argv):
+                    tab["screen"] = None
+                    screen.unlink()
+                    pi_tabs.append((tab, fg_pid, argv))
                 elif is_agy(argv):
                     tab["screen"] = None
                     screen.unlink()
@@ -564,6 +737,7 @@ def save_locked(file, quiet):
         return
 
     resolve_opencode_tabs(opencode_tabs, quiet)
+    resolve_pi_tabs(pi_tabs, quiet)
     resolve_agy_tabs(agy_tabs, quiet)
     prune_trackers()
     kwin = kwin_windows()
@@ -1183,11 +1357,13 @@ def restore_locked(file, run):
             screen_copy = script.with_suffix(".screen")
             tab["screen"] = str(screen_copy) if screen_copy.exists() else None
             oc = tab.get("opencode")
+            pi = tab.get("pi")
             agy = tab.get("agy")
             print(f"  window {wi} tab {ti}: {tab['cwd']}"
                   + (f"  opencode={oc['session'] or 'home'} ({oc['source']})" if oc else "")
+                  + (f"  pi={pi['session'] or pi.get('file') or 'new'} ({pi['source']})" if pi else "")
                   + (f"  agy={agy['session'] or ('continue' if agy['source'] == 'continue' else 'home')} ({agy['source']})" if agy else "")
-                  + (f"  cmd={tab['command']!r}" if tab.get("command") and not oc and not agy else ""))
+                  + (f"  cmd={tab['command']!r}" if tab.get("command") and not oc and not pi and not agy else ""))
             fields = [f"workdir: {tab['cwd']}", f"command: /bin/sh {shlex.quote(str(script))}"]
             if tab.get("profile"):
                 fields.append(f"profile: {tab['profile']}")
@@ -1238,8 +1414,15 @@ def restore_locked(file, run):
 def tab_key(tab):
     """What must survive a restore. Plain commands are only shown, not re-run."""
     oc = tab.get("opencode")
+    pi = tab.get("pi")
     agy = tab.get("agy")
-    tui = ("opencode", oc["session"]) if oc else (("agy", agy["session"]) if agy else None)
+    tui = None
+    if oc:
+        tui = ("opencode", oc["session"])
+    elif pi:
+        tui = ("pi", pi["session"] or pi.get("file"))
+    elif agy:
+        tui = ("agy", agy["session"])
     return (tab["cwd"], tab.get("profile"), tui)
 
 
@@ -1290,8 +1473,8 @@ def verify(expected_file, actual_file):
                     print(f"verify: note: window {wi} tab {ti} ({e['cwd']}) agy --continue opened "
                           f"{a['agy'].get('session') or 'home'} (source {a['agy'].get('source')})")
                 else:
-                    src = (a["opencode"]["source"] if a.get("opencode")
-                           else (a["agy"]["source"] if a.get("agy") else None))
+                    agent = a.get("opencode") or a.get("pi") or a.get("agy")
+                    src = agent["source"] if agent else None
                     issues.append(f"expected {tab_key(e)}, found {tab_key(a)}"
                                   + (f" (source {src})" if src else ""))
             if e.get("current") and not a.get("current"):
@@ -1473,6 +1656,10 @@ def doctor():
         tracked = [f for f in OC_TRACKER_DIR.glob("*.json") if tracker_live(f)] if OC_TRACKER_DIR.exists() else []
         check("WARN", "opencode session tracker plugin reporting", bool(tracked),
               f"{len(tracked)} running instance(s)", "restart opencode after installing the plugin")
+    if shutil.which("pi"):
+        tracked = [f for f in PI_TRACKER_DIR.glob("*.json") if tracker_live(f)] if PI_TRACKER_DIR.exists() else []
+        check("WARN", "pi session tracker extension reporting", bool(tracked),
+              f"{len(tracked)} running instance(s)", "run /reload or restart pi after installing the extension")
     if shutil.which("agy"):
         bridge_ok = False
         try:

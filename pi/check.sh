@@ -162,3 +162,99 @@ EOF
 EXT_DIR=$repo/pi QDBUS_LOG=$work/qdbus.log XDG_STATE_HOME=$work/state SESSIONS_DIR=$work/sessions \
   PATH="$work/bin:$PATH" KONSOLE_DBUS_SERVICE=org.kde.konsole-test KONSOLE_DBUS_SESSION=/Sessions/1 \
   bun "$work/run.mjs"
+
+# Test konsole-state pi detection, argv parsing, resolution, tab_key & verify.
+REPO="$repo" WORK="$work" python3 - <<'PY'
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+from contextlib import redirect_stdout
+from pathlib import Path
+
+repo = Path(os.environ["REPO"])
+work = Path(os.environ["WORK"])
+loader = importlib.machinery.SourceFileLoader("konsole_state", str(repo / "bin/konsole-state"))
+spec = importlib.util.spec_from_loader("konsole_state", loader)
+ks = importlib.util.module_from_spec(spec)
+loader.exec_module(ks)
+
+for yes in (["pi"], ["/home/u/.local/bin/pi", "--session", "abc"], ["pi", "--model", "sonnet"], ["pi", "--mode", "text"]):
+    assert ks.is_pi(yes), f"expected is_pi({yes!r}) == True"
+for no in (
+    ["pi", "-p", "hi"], ["pi", "--print", "hi"], ["pi", "--mode", "rpc"], ["pi", "--mode=json"],
+    ["pi", "install", "pkg"], ["pi", "list"], ["pi", "--export", "a.jsonl"],
+    ["pi", "--list-models"], ["pi", "--help"], ["pi", "--version"], ["pi-rpc"],
+):
+    assert not ks.is_pi(no), f"expected is_pi({no!r}) == False"
+
+assert ks.argv_pi_session(["pi", "--session", "s1"]) == (True, "s1")
+assert ks.argv_pi_session(["pi", "--session=s2"]) == (True, "s2")
+assert ks.argv_pi_session(["pi", "--session-id", "s3"]) == (True, "s3")
+assert ks.argv_pi_session(["pi", "--no-session"]) == (True, None)
+assert ks.argv_pi_session(["pi"]) == (False, None)
+
+pi_tracker = work / "pi-tracker"
+pi_tracker.mkdir()
+pi_agent = work / "pi-agent"
+cwd = str((work / "proj").resolve())
+Path(cwd).mkdir()
+sdir = ks.pi_session_dir_for_cwd(cwd, agent_dir=pi_agent)
+sdir.mkdir(parents=True)
+
+f1 = sdir / "1.jsonl"
+f2 = sdir / "2.jsonl"
+f3 = sdir / "3.jsonl"
+f1.write_text(json.dumps({"type": "session", "id": "pi-s1", "cwd": cwd}) + "\n")
+f2.write_text(json.dumps({"type": "session", "id": "pi-s2", "cwd": cwd}) + "\n")
+f3.write_text(json.dumps({"type": "session", "id": "pi-s3", "cwd": cwd}) + "\n")
+os.utime(f1, (1000, 1000))
+os.utime(f2, (2000, 2000))
+os.utime(f3, (3000, 3000))
+
+(pi_tracker / "111111.json").write_text(json.dumps({"sessionID": "pi-s1", "sessionFile": str(f1)}))
+(pi_tracker / "222222.json").write_text(json.dumps({"sessionID": None, "sessionFile": None}))
+
+t_exact = {"cwd": cwd, "profile": "Default"}
+t_blank = {"cwd": cwd, "profile": "Default"}
+t_g1 = {"cwd": cwd, "profile": "Default"}
+t_g2 = {"cwd": cwd, "profile": "Default"}
+t_ephem = {"cwd": cwd, "profile": "Default"}
+
+ks.resolve_pi_tabs(
+    [
+        (t_exact, 111111, ["pi"]),
+        (t_blank, 222222, ["pi"]),
+        (t_g1, 333333, ["pi"]),
+        (t_g2, 444444, ["pi"]),
+        (t_ephem, 555555, ["pi", "--no-session"]),
+    ],
+    quiet=True,
+    tracker_dir=pi_tracker,
+    agent_dir=pi_agent,
+)
+assert t_exact["pi"] == {"session": "pi-s1", "file": str(f1), "source": "plugin"}, t_exact
+assert t_exact["command"] == f"pi --session {f1}" and t_exact["autorun"] is True
+assert t_blank["pi"] == {"session": None, "file": None, "source": "plugin"}, t_blank
+assert t_blank["command"] == "pi" and t_blank["autorun"] is True
+assert t_ephem["pi"] == {"session": None, "file": None, "source": "argv"}, t_ephem
+assert t_ephem["command"] == "pi" and t_ephem["autorun"] is True
+assert {t_g1["pi"]["session"], t_g2["pi"]["session"]} == {"pi-s3", "pi-s2"}, (t_g1, t_g2)
+assert t_g1["pi"]["source"] == "guess" and t_g2["pi"]["source"] == "guess"
+
+assert ks.tab_key(t_exact) == (cwd, "Default", ("pi", "pi-s1"))
+exp_file = work / "exp.json"
+act_ok = work / "act_ok.json"
+act_bad = work / "act_bad.json"
+exp_file.write_text(json.dumps({"windows": [{"tabs": [t_exact]}]}))
+act_ok.write_text(json.dumps({"windows": [{"tabs": [t_exact]}]}))
+act_bad.write_text(json.dumps({"windows": [{"tabs": [{**t_exact, "pi": {"session": "pi-s2", "file": str(f2), "source": "guess"}}]}]}))
+with redirect_stdout(io.StringIO()):
+    assert ks.verify(exp_file, act_ok) == 0
+buf = io.StringIO()
+with redirect_stdout(buf):
+    assert ks.verify(exp_file, act_bad) == 1
+assert "(source guess)" in buf.getvalue() and "pi-s2" in buf.getvalue()
+print("ok")
+PY
